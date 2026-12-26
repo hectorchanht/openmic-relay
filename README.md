@@ -69,7 +69,9 @@ parts:
    (HAM state timestamps preserved), then journals it like any other data.
    Imported once per URL (tracked in storage).
 
-**After migration, clear both vars** so the DO can sleep when idle.
+The migration is over and the Railway relay is gone, so both are unset. Set
+them only for a new migration and clear them after it: an outbound dial keeps
+the DO awake.
 
 ## Local dev & tests
 
@@ -96,16 +98,12 @@ deployed via the dashboard instead:
    + `[[migrations]]` in `wrangler.toml` already declare binding
    `GUN_RELAY` → class `GunRelay` (tag `v1`, `new_sqlite_classes`).
    Verify the class appears under Durable Objects after the first deploy.
-3. Settings → Variables: `GUN_PEERS` / `GUN_IMPORT_URL` are pre-set in
-   `wrangler.toml` to the old Railway relay for carryover — clear both
-   after migration (and make sure the Railway service redeployed with the
-   `/export` endpoint first).
-4. The Worker will be live at
-   `https://openmic-relay.<account>.workers.dev`, serving the Gun protocol
-   at `https://openmic-relay.<account>.workers.dev/gun`.
-5. Flip the app: Vercel project `openmic` → env
-   `NEXT_PUBLIC_GUN_PEERS=https://openmic-relay.<account>.workers.dev/gun`
-   → redeploy. Then retire the Railway service.
+3. The Worker is live at `https://openmic-relay.gowithin.workers.dev`,
+   serving the Gun protocol at `/gun`.
+4. The app ([openq](https://github.com/hectorchanht/openq)) names this URL in
+   `src/libs/peers.js`. Its `relay-watch` workflow writes and reads through
+   the relay every 30 minutes. Changing the Worker name or account means
+   changing that file too.
 
 ## Cost
 

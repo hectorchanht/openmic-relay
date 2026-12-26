@@ -20,7 +20,7 @@
 // rfs, radisk, ws server, serve). The core has the full Gun graph + DAM
 // mesh with zero node builtins, so it bundles cleanly for Workers with no
 // nodejs_compat needed.
-import Gun from 'gun/gun';
+import Gun from 'gun/gun.js';
 // (Keep the ESM import: gun.js's UMD wrapper throws `ReferenceError: Gun
 // is not defined` if loaded via `const Gun = require(...)` — TDZ quirk.)
 
@@ -36,8 +36,13 @@ Gun.on('opt', function (root) {
 const rand = (prefix) =>
   `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+// Gun derives ids from a message id by appending a digit, so replay1 would
+// claim replay10 and that soul would be dropped as a duplicate.
+const bootId = (kind, n) => `${kind}${n}-`;
+
 const JOURNAL_PREFIX = 'soul:';
 const SNAPSHOT_MS = 5000;
+const MAX_KEYS_PER_PUT = 128; // storage.put(entries) throws above this
 const HEARTBEAT_EVERY_N_TICKS = 2; // -> ~10s, mirrors Gun's own 20s wire heartbeat
 const REDIAL_BASE_MS = 5000;
 const REDIAL_MAX_MS = 60000;
@@ -285,27 +290,27 @@ export class GunRelay {
     if (!this.gun) return;
     const graph = this.gun._.graph || {};
     const seen = new Set();
-    const puts = {};
-    let changed = false;
+    const changed = [];
     for (const soul of Object.keys(graph)) {
       seen.add(soul);
       const raw = JSON.stringify(graph[soul]);
-      if (this.lastSnapshot.get(soul) !== raw) {
-        this.lastSnapshot.set(soul, raw);
-        puts[JOURNAL_PREFIX + soul] = graph[soul];
-        changed = true;
-      }
+      if (this.lastSnapshot.get(soul) !== raw) changed.push([soul, raw]);
     }
     const dels = [];
     for (const soul of [...this.lastSnapshot.keys()]) {
       if (!seen.has(soul)) {
         this.lastSnapshot.delete(soul);
         dels.push(JOURNAL_PREFIX + soul);
-        changed = true;
       }
     }
-    if (!changed) return;
-    if (Object.keys(puts).length) await this.state.storage.put(puts);
+    for (let i = 0; i < changed.length; i += MAX_KEYS_PER_PUT) {
+      const batch = changed.slice(i, i + MAX_KEYS_PER_PUT);
+      await this.state.storage.put(
+        Object.fromEntries(batch.map(([soul, raw]) => [JOURNAL_PREFIX + soul, JSON.parse(raw)]))
+      );
+      // Only now: a soul marked before a failed write would never be retried.
+      for (const [soul, raw] of batch) this.lastSnapshot.set(soul, raw);
+    }
     for (const k of dels) await this.state.storage.delete(k);
   }
 
@@ -330,7 +335,7 @@ export class GunRelay {
       for (const soul of Object.keys(graph || {})) {
         const node = graph[soul];
         if (!node || typeof node !== 'object') continue;
-        this.mesh.hear({ '#': 'import' + n++, put: { [soul]: node } }, sink);
+        this.mesh.hear({ '#': bootId('import', n++), put: { [soul]: node } }, sink);
       }
       await this.state.storage.put(marker, Date.now());
       // Persist immediately: snapshotJournal diffs against lastSnapshot,
@@ -354,7 +359,7 @@ export class GunRelay {
       // Wire-format graph fragment: { soul: { _: {#, >}, key: val } }.
       // Goes through HAM with the ORIGINAL state timestamps preserved.
       try {
-        this.mesh.hear({ '#': 'replay' + n++, put: { [soul]: node } }, sink);
+        this.mesh.hear({ '#': bootId('replay', n++), put: { [soul]: node } }, sink);
       } catch (e) {
         console.log('replay error:', soul, e && e.message);
       }

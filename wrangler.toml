@@ -17,11 +17,6 @@ class_name = "GunRelay"
 tag = "v2"
 new_sqlite_classes = ["GunRelay"]
 
-[vars]
-# Existing Gun relays to sync from on first contact (old-data carryover).
-# Comma-separated. Clear this after migration to let the DO sleep when idle.
-GUN_PEERS = "https://rushgun-relay-production.up.railway.app/gun"
-# One-time import: GET <url> must return { soul: node, ... } (the old
-# relay's /export). Imported once per URL on first boot, then journaled.
-# Clear after migration.
-GUN_IMPORT_URL = "https://rushgun-relay-production.up.railway.app/export"
+# GUN_PEERS / GUN_IMPORT_URL (old-data carryover, see README) are unset on
+# purpose: the Railway relay they named is gone. Dialling it kept the Durable
+# Object awake, and anyone who claimed that hostname could have fed us data.

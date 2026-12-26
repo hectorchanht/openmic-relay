@@ -9,7 +9,8 @@
   "scripts": {
     "dev": "wrangler dev --local",
     "deploy": "wrangler deploy",
-    "test": "node test/relay.test.cjs"
+    "test": "npm run test:journal && node test/relay.test.cjs",
+    "test:journal": "node --test --test-force-exit test/journal.test.mjs"
   },
   "type": "module",
   "version": "1.0.0",

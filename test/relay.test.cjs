@@ -83,6 +83,8 @@ async function stopWrangler(p) {
   check('client B reads post+vote via relay', read.ok, read.out.trim().split('\n').pop());
 
   // ---- phase 3: persistence across restart ----
+  // The relay journals every 5 s (SNAPSHOT_MS); killing it sooner tests the timer, not the journal.
+  await sleep(7000);
   await stopWrangler(w);
   await sleep(2000);
   w = startWrangler('GUN_PEERS=\n');

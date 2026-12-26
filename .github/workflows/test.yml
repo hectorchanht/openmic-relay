@@ -1,0 +1,21 @@
+name: test
+# Cloudflare Workers Builds deploys main on push. Push a branch first and
+# merge only when this is green.
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm install --no-save --no-audit --no-fund wrangler@4
+      - run: npm test

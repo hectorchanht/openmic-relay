@@ -1,11 +1,10 @@
 # openmic-relay
 
-Cloudflare Worker + Durable Object Gun relay for [OpenMic](https://github.com/hectorchanht/openmic)
-(live anonymous Q&A for events). Replaces the old Railway relay
-(`rushgun-relay-production.up.railway.app`), whose container filesystem was
-ephemeral — history was lost on every restart.
+**[繁體中文](README.md) | [English](README.en.md)**
 
-## Architecture
+[OpenMic](https://github.com/hectorchanht/openmic)（活動用的即時匿名問答）的 Gun relay，以 Cloudflare Worker + Durable Object 運行。取代舊有的 Railway relay（`rushgun-relay-production.up.railway.app`）：其 container filesystem 並不持久，每次重啟，歷史紀錄即全部遺失。
+
+## 架構
 
 ```
 browser --wss--> /gun --Upgrade--> Worker --fetch--> GunRelay (Durable Object, id "gun")
@@ -14,66 +13,37 @@ browser --wss--> /gun --Upgrade--> Worker --fetch--> GunRelay (Durable Object, i
                                               shared by every connected peer
 ```
 
-A plain Worker can't host a Gun relay: every request runs in its own
-isolate, so peers would never see each other. The Durable Object gives us
-**one** long-lived isolate holding **one** Gun instance; the entry Worker
-just forwards `/gun` websocket upgrades to the singleton `GunRelay`.
+單靠普通 Worker 無法承載 Gun relay：每個 request 在各自的 isolate 執行，peer 之間永遠互不相見。Durable Object 提供**一個**長期存活的 isolate，內有**一個** Gun instance；入口 Worker 只負責將 `/gun` 的 websocket upgrade 轉發至唯一的 `GunRelay`。
 
-## How the mesh bridge works
+## Mesh bridge 如何運作
 
-No hand-rolled wire protocol. We run Gun's own code:
+沒有自製的 wire protocol，執行的是 Gun 自己的 code：
 
-- `import Gun from 'gun/gun'` — the core browser build, **not** the package
-  main (`lib/server.js`), which drags in node-only modules (UDP multicast,
-  `ws` server, rfs/radisk). The core has the full graph + DAM mesh with
-  zero node builtins, so it bundles cleanly with no `nodejs_compat`.
-- `Gun.on('opt', root => root.opt.mesh = root.opt.mesh || Gun.Mesh(root))`
-  creates the real mesh, exactly like Gun's own `lib/wire.js` transport.
-- Each client socket becomes a mesh peer: `mesh.hi(peer)` on open,
-  `mesh.hear(raw, peer)` on message, `mesh.bye(peer)` on close/error, with
-  `peer.wire.send = raw => ws.send(raw)`. Gun's mesh dedups by message id,
-  so broadcast fan-out is safe.
-- `Gun({ WebSocket: false, localStorage: false, file: false })` — no
-  built-in transports, no disk (Workers have no filesystem).
+- `import Gun from 'gun/gun'` — 瀏覽器用的 core build，**不是** package main（`lib/server.js`）；後者會帶入只適用於 node 的 module（UDP multicast、`ws` server、rfs/radisk）。Core 已有完整的 graph + DAM mesh，不用任何 node builtin，因此無須 `nodejs_compat` 亦可乾淨地 bundle。
+- `Gun.on('opt', root => root.opt.mesh = root.opt.mesh || Gun.Mesh(root))` 建立真正的 mesh，與 Gun 自己的 `lib/wire.js` transport 做法相同。
+- 每個 client socket 成為一個 mesh peer：open 時 `mesh.hi(peer)`，收到訊息時 `mesh.hear(raw, peer)`，close/error 時 `mesh.bye(peer)`，並設 `peer.wire.send = raw => ws.send(raw)`。Gun 的 mesh 以 message id 去除重複，因此 broadcast fan-out 是安全的。
+- `Gun({ WebSocket: false, localStorage: false, file: false })` — 不用內置 transport，不用磁碟（Workers 沒有 filesystem）。
 
-(Quirk documented in `src/relay.js`: gun.js's UMD wrapper throws
-`ReferenceError: Gun is not defined` if loaded via `const Gun =
-require(...)` — keep the ESM import.)
+（`src/relay.js` 記錄了一個怪癖：若以 `const Gun = require(...)` 載入，gun.js 的 UMD wrapper 會拋出 `ReferenceError: Gun is not defined`，故須保留 ESM import。）
 
-## Durability
+## 持久性
 
-The in-memory graph is journaled to Durable Object storage:
+記憶體內的 graph 會以 journal 形式寫入 Durable Object storage：
 
-- Every 5s (alarm, while sockets are connected) + on socket close, changed
-  souls are written per-key (`soul:<soul>`) — OpenMic data is tiny text.
-- On (re)construction, the journal is replayed **through the mesh** as
-  wire-format graph fragments (`{ '#': id, put: { soul: { _: {#, >}, … } }
-  }`), preserving the original HAM state timestamps.
-- When idle (no sockets, no outbound peers), the DO is allowed to sleep —
-  no duration billing while hibernating.
+- 每 5 秒（有 socket 連線期間以 alarm 觸發）及每次 socket 關閉時，有變動的 soul 逐 key 寫入（`soul:<soul>`）；OpenMic 的資料只是極少量文字。
+- 每次（重新）建構時，journal 以 wire-format graph fragment（`{ '#': id, put: { soul: { _: {#, >}, … } } }`）**經 mesh** 重播，保留原有的 HAM state timestamp。
+- 閒置時（無 socket、無 outbound peer），DO 可以休眠；hibernate 期間不計 duration 費用。
 
-## Old-data carryover
+## 舊資料承接
 
-Gun's mesh sync is **pull-based**: dialing a peer does *not* push its
-existing graph to us — a fresh relay would start empty. Carryover is two
-parts:
+Gun 的 mesh sync 是 **pull-based**：撥號連接一個 peer，*不會*令對方把現有 graph 推送過來，因此全新的 relay 會由空白開始。承接分兩部分：
 
-1. **`GUN_PEERS`** (comma-separated, `wrangler.toml` `[vars]`) — the DO
-   dials each listed relay with a Workers `WebSocket` and bridges it into
-   the mesh, so *live* writes keep flowing between old and new during the
-   transition.
-2. **`GUN_IMPORT_URL`** — one-time import. The old relay exposes
-   `GET /export` → `{ soul: node, ... }` (added to
-   [rushgun-relay](https://github.com/hectorchanht/rushgun-relay)); on
-   first boot the DO fetches it and replays every soul through the mesh
-   (HAM state timestamps preserved), then journals it like any other data.
-   Imported once per URL (tracked in storage).
+1. **`GUN_PEERS`**（以逗號分隔，`wrangler.toml` 的 `[vars]`）— DO 以 Workers `WebSocket` 連接清單上每個 relay，並接入 mesh，使過渡期間新舊兩邊的*即時*寫入持續互通。
+2. **`GUN_IMPORT_URL`** — 一次性匯入。舊 relay 提供 `GET /export` → `{ soul: node, ... }`（已加入 [rushgun-relay](https://github.com/hectorchanht/rushgun-relay)）；DO 首次啟動時讀取，將每個 soul 經 mesh 重播（保留 HAM state timestamp），再如其他資料一樣寫入 journal。每個 URL 只匯入一次（於 storage 記錄）。
 
-The migration is over and the Railway relay is gone, so both are unset. Set
-them only for a new migration and clear them after it: an outbound dial keeps
-the DO awake.
+遷移已經完成，Railway relay 亦已不在，因此兩者均未設定。只在新一次遷移時設定，完成後即清除：outbound 連線會令 DO 一直保持喚醒。
 
-## Local dev & tests
+## 本機開發及測試
 
 ```bash
 npm install
@@ -81,45 +51,30 @@ npm run dev      # wrangler dev --local  (no Cloudflare login needed)
 npm test         # real-Gun client test: two node clients through the relay
 ```
 
-`npm test` spins up `wrangler dev` locally, then:
-1. client A puts a post + a vote through `ws://localhost:8787/gun`,
-2. client B (separate process) reads them back — proves relay fan-out,
-3. kills wrangler, restarts it, and confirms the data survived (DO storage
-   persisted in `.wrangler/state`) — proves the journal + replay.
+`npm test` 會在本機啟動 `wrangler dev`，然後：
+1. client A 經 `ws://localhost:8787/gun` 寫入一個 post 及一票，
+2. client B（另一個 process）讀回，證明 relay 的 fan-out 有效，
+3. 終止 wrangler 再重啟，確認資料仍在（DO storage 保存於 `.wrangler/state`），證明 journal 及重播有效。
 
-## Deploy (dashboard, git integration)
+## 部署（dashboard，git integration）
 
-Cloudflare API tokens don't work from some environments — this repo is
-deployed via the dashboard instead:
+Cloudflare API token 在某些環境不能使用，因此此 repo 改由 dashboard 部署：
 
-1. Workers & Pages → Create → Connect to Git → `hectorchanht/openmic-relay`
-   @ `main`. **Build command: empty. Deploy command: `npx wrangler deploy`.**
-2. Settings → Bindings → Durable Objects: the `[[durable_objects.bindings]]`
-   + `[[migrations]]` in `wrangler.toml` already declare binding
-   `GUN_RELAY` → class `GunRelay` (tag `v1`, `new_sqlite_classes`).
-   Verify the class appears under Durable Objects after the first deploy.
-3. The Worker is live at `https://openmic-relay.gowithin.workers.dev`,
-   serving the Gun protocol at `/gun`.
-4. The app ([openq](https://github.com/hectorchanht/openq)) names this URL in
-   `src/libs/peers.js`. Its `relay-watch` workflow writes and reads through
-   the relay every 30 minutes. Changing the Worker name or account means
-   changing that file too.
+1. Workers & Pages → Create → Connect to Git → `hectorchanht/openmic-relay` @ `main`。**Build command：留空。Deploy command：`npx wrangler deploy`。**
+2. Settings → Bindings → Durable Objects：`wrangler.toml` 內的 `[[durable_objects.bindings]]` + `[[migrations]]` 已宣告 binding `GUN_RELAY` → class `GunRelay`（tag `v1`，`new_sqlite_classes`）。首次部署後，確認該 class 出現於 Durable Objects 之下。
+3. Worker 的線上位址為 `https://openmic-relay.gowithin.workers.dev`，Gun protocol 在 `/gun`。
+4. App（[openq](https://github.com/hectorchanht/openq)）在 `src/libs/peers.js` 寫明此 URL，其 `relay-watch` workflow 每 30 分鐘經 relay 寫入並讀回一次。更改 Worker 名稱或帳戶，即須同時更改該檔案。
 
-## Cost
+## 成本
 
-On the existing Workers Paid plan ($5/mo): Workers requests (10M/mo
-included), Durable Object requests (1M/mo included, websocket messages
-billed 20:1), DO duration (400k GB-s/mo included — a single idle-ish DO is
-~340k GB-s/mo even if kept awake 24/7), DO storage (5 GB-month included;
-OpenMic's graph is kilobytes). **Effectively $0 on top of the $5 plan**,
-and the Railway cost (~$5/mo after trial) goes away.
+使用現有的 Workers Paid plan（$5/月）：Workers request（每月包 10M）、Durable Object request（每月包 1M，websocket message 按 20:1 計費）、DO duration（每月包 400k GB-s；一個大致閒置的 DO 即使全天候保持喚醒，亦約為每月 340k GB-s）、DO storage（包 5 GB-month；OpenMic 的 graph 只有數 KB）。**在 $5 plan 之上實際增加 $0**，Railway 的費用（試用期後約 $5/月）亦可省去。
 
-## Endpoints
+## Endpoint
 
-- `GET /` or `GET /gun` → `openmic gun relay is alive`
-- `GET /healthz` → `{ ok, souls, peers, journaled, ts }` from the live DO
-- `WS /gun` → Gun protocol (this is what the app uses)
+- `GET /` 或 `GET /gun` → `openmic gun relay is alive`
+- `GET /healthz` → 由運行中的 DO 回傳 `{ ok, souls, peers, journaled, ts }`
+- `WS /gun` → Gun protocol（app 所用）
 
-## License
+## 授權
 
 MIT
